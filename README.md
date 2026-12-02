@@ -5,8 +5,8 @@ points oldest first. Points expire a set number of months after they are earned,
 follow the points earned in the last 12 months. Returns reverse the points a purchase earned. Every member has a
 balance and a ledger of every movement.
 
-Backend only: a .NET 10 minimal API with EF Core and SQLite, split into Domain, Application, Infrastructure and
-Api projects, with xUnit unit and integration tests.
+Backend only: a TypeScript HTTP API on Node.js with Fastify, Drizzle ORM and SQLite (better-sqlite3), split
+into domain, application, infrastructure and api layers, with Vitest unit and integration tests.
 
 ## How points work
 
@@ -133,22 +133,22 @@ Membership goes `Active ⇄ Suspended → Closed`, and also `Active → Closed`:
     0 tier upgrades and 1 downgrade.
     ```
 
-- **Concurrency**: purchases, returns, redemptions, closing, tier changes, rule activation and the daily job
-  hold the database write lock from their first read to their commit. So two redemptions at the same moment
-  cannot spend the same points, and the job cannot expire points a redemption is spending. Updates also carry a
-  version, so two changes to the same record cannot both succeed.
+- **Concurrency**: every write runs in one SQLite `IMMEDIATE` transaction, which takes the write lock before it
+  reads. So two redemptions at the same moment cannot spend the same points, and the job cannot expire points a
+  redemption is spending. Every record also has a version number, and saving a stale copy returns
+  `409 Conflict`.
 - **Audit trail**: every insert, update and delete is written to an audit table in the same transaction.
   - Each entry records the changed values, the actor (from the `X-Actor` header) and the time.
   - Owned items, such as purchase lines and returns, get entries of their own.
   - Status changes are summarised as "Status changed from X to Y".
   - Entity types are class names, such as `Member`, `Purchase`, `PurchaseLine`, `PurchaseReturn`, `PointsLot`,
     `LedgerEntry`, `Redemption`, `EarningRule`, `TierLevel`, `ProgramSettings` and `DailyRun`.
-- **Domain events**, dispatched after the transaction commits to any registered `IDomainEventHandler<TEvent>`:
+- **Domain events**, published after the transaction commits to any handler registered on the event dispatcher:
   - `PointsEarned`, when a purchase earns points;
   - `PointsExpiring`, when the daily job gives notice of points about to expire;
   - `TierChanged`, with the tiers, the points and whether it is an upgrade.
 
-  No handlers are registered yet; they are the hook for the features below.
+  The server only logs them; they are the hook for the features below.
 - **Lists**: every list endpoint supports filters plus `page` and `pageSize` (max 100). Each returns `items`,
   `page`, `pageSize`, `totalCount`, `totalPages`, `hasPreviousPage` and `hasNextPage`.
 - **Seed data**: about 14 months of activity, replayed through the application services with a clock that
@@ -188,45 +188,50 @@ recorded purchases, returns, redemptions and job runs.
 
 ## Requirements
 
-- .NET 10 SDK (10.0.100 or later)
+- Node.js 22 or later, with npm
 
 ## Build, run and test
 
 From the repository root:
 
 ```bash
-dotnet build
-dotnet test
-dotnet run --project src/PointsHub.Api --launch-profile http
+npm install
+npm run build
+npm test
+npm start
 ```
+
+`npm test` runs the unit and integration tests; `npm run test:unit` and `npm run test:integration` run one
+group, and `npm run typecheck` checks the types of the source and the tests. `npm run dev` starts the API from
+the TypeScript sources without a build.
 
 The API listens on `http://localhost:5088`. On start-up it:
 
-1. applies the EF Core migrations to a SQLite file named `pointshub.db`, created in `src/PointsHub.Api` when
-   started with `dotnet run`;
+1. applies the migrations in `drizzle/` to a SQLite file named `pointshub.db` in the current folder;
 2. loads the seed data if the database is empty;
 3. starts the daily job.
 
-Delete the file to start over. The OpenAPI document is at `http://localhost:5088/openapi/v1.json`.
+Delete the file to start over.
 
-Settings in `src/PointsHub.Api/appsettings.json`:
+Settings are read from environment variables:
 
-| Setting | Default | Meaning |
+| Variable | Default | Meaning |
 | --- | --- | --- |
-| `ConnectionStrings:PointsHub` | `Data Source=pointshub.db` | SQLite database file |
-| `Database:ApplyMigrations` | `true` | Apply migrations on start-up |
-| `Database:SeedSampleData` | `true` | Load sample data into an empty database |
-| `DailyJob:Enabled` | `true` | Run the daily job on start-up and every day |
-| `DailyJob:RunAtUtc` | `02:00:00` | Time of day, in UTC, the daily job runs |
+| `PORT` | `5088` | Port to listen on |
+| `HOST` | `127.0.0.1` | Address to listen on |
+| `DATABASE_PATH` | `pointshub.db` | SQLite database file |
+| `SEED_SAMPLE_DATA` | `true` | Load sample data into an empty database |
+| `DAILY_JOB_ENABLED` | `true` | Run the daily job on start-up and every day |
+| `DAILY_JOB_RUN_AT_UTC` | `02:00` | Time of day, in UTC, the daily job runs |
+| `LOG_LEVEL` | `info` | Log level (`fatal`, `error`, `warn`, `info`, `debug`) |
 
 The programme rules themselves (expiry, notice, redemption minimum and step, claim window) are kept in the
 database and changed through `PUT /api/settings`.
 
-To add a migration after changing the model:
+To add a migration after changing `src/infrastructure/persistence/schema.ts`:
 
 ```bash
-dotnet tool restore
-dotnet ef migrations add <Name> -p src/PointsHub.Infrastructure -s src/PointsHub.Api -o Persistence/Migrations
+npm run db:generate
 ```
 
 ## Example requests
@@ -329,14 +334,17 @@ Errors use problem details:
 
 ```
 src/
-  PointsHub.Domain          Settings, categories, tiers, earning rules, members, lots and ledger, purchases, returns,
-                            redemptions, the daily job's rules
-  PointsHub.Application     Use cases, validation, paging, DTOs
-  PointsHub.Infrastructure  EF Core context, audit trail, event dispatch, the scheduled job, migrations, seed data
-  PointsHub.Api             Minimal API endpoints and error mapping
-tests/
-  PointsHub.UnitTests         Domain, calculation and validation rules, no database
-  PointsHub.IntegrationTests  The HTTP API against a real SQLite database, including concurrent requests and the schedule
+  domain/          Settings, categories, tiers, earning rules, members, lots and ledger, purchases, returns,
+                   redemptions, the daily job's rules
+  application/     Use cases, request validation, paging, DTOs, repository ports
+  infrastructure/  Drizzle schema and repositories, change tracking with audit, events, the scheduled job,
+                   seed data
+  api/             Fastify routes, error mapping, settings, server start-up
+drizzle/           SQL migrations
+test/
+  unit/            Domain, calculation and validation rules, no database
+  integration/     The HTTP API against an in-memory SQLite database, including concurrent requests and the
+                   schedule
 ```
 
 The calculations live in plain classes without database access:
@@ -348,8 +356,8 @@ The calculations live in plain classes without database access:
 - `TierLadder` finds a member's tier.
 - `DailyMaintenance` and `DailySchedule` hold the daily job's work and timing.
 
-Endpoints only bind the request and call an application service. Times come from `TimeProvider`, so tests use a
-fake clock.
+Routes only read the request and call an application service. Times come from a `Clock`, so tests use a manual
+clock.
 
 ## License
 
